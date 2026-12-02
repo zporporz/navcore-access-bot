@@ -71,7 +71,7 @@ test("request SQL enforces global and personal cooldown, no daily limit",async()
   d.exec("CREATE TABLE access_requests(interaction_id TEXT PRIMARY KEY,guild_id TEXT,discord_user_id TEXT,created_at TEXT)");
   const insert=d.prepare(INSERT_REQUEST_SQL);
   const base=Date.parse("2026-12-02T00:00:00Z");
-  const run=(i:string,u:string,minutes:number)=>Number(insert.run(i,guild,u,new Date(base+minutes*60000).toISOString()).changes);
+  const run=(i:string,u:string,minutes:number)=>Number(insert.run({"?1":i,"?2":guild,"?3":u,"?4":new Date(base+minutes*60000).toISOString()}).changes);
   assert.equal(run("1",user,0),1);
   assert.equal(run("2","other",0),0);
   assert.equal(run("3","other",2.99),0);
