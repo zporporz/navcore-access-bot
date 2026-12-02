@@ -1,2 +1,2 @@
-# Stage 04A
-Stage 03A merged, CI passed, owner confirmed live panel and D1 insert. Cooldown and role-denial runtime checks pending. Stage 04A adds best-effort request metadata notifications to configured private Discord log channel after successful D1 insert; no authentication codes. Worker secret and private channel permissions need configuration. CI, merge and runtime verification pending. No retry/outbox; D1 remains authoritative. No Gmail integration.
+# Stage 05A
+Stage 04A CI and merge passed; owner confirmed live Discord audit message at 17:48 ICT on 2026-12-02. Role and cooldown runtime checks remain pending. Stage 05A adds a standalone Gmail metadata-only admin notification script, scoped private Discord webhook, message-level deduplication and one-minute polling. No worker or database changes. No authentication code retrieval or forwarding. Apps Script installation and live runtime test pending.
