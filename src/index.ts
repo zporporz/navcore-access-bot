@@ -1,5 +1,59 @@
+interface Statement {
+  bind(...values: string[]): Statement;
+}
+interface Database {
+  prepare(sql: string): Statement;
+  batch(statements: Statement[]): Promise<{meta: {changes: number}}[]>;
+}
 export interface Env {
   DISCORD_PUBLIC_KEY?: string;
+  DISCORD_GUILD_ID?: string;
+  REQUEST_CHANNEL_ID?: string;
+  REQUEST_ROLE_ID?: string;
+  DB?: Database;
+}
+type Interaction = {
+  type?: number; id?: string; guild_id?: string; channel_id?: string;
+  member?: {user?: {id?: string}; roles?: string[]; permissions?: string};
+  data?: {name?: string; custom_id?: string};
+};
+const snowflake = (id: unknown): id is string => typeof id === "string" && /^[0-9]{17,20}$/.test(id);
+const reply = (content: string) => Response.json({type:4,data:{content,flags:64,allowed_mentions:{parse:[]}}});
+const panel = () => Response.json({type:4,data:{
+  embeds:[{title:"NAVCORE | Access Request",description:"Send an access inquiry to the account owner. Requests are audited. No authentication codes are distributed by this bot.",color:65535}],
+  components:[{type:1,components:[{type:2,style:1,label:"Request Access",custom_id:"navcore_request_v1"}]}],
+  allowed_mentions:{parse:[]}
+}});
+async function handleRequest(i: Interaction, env: Env): Promise<Response> {
+  if (!snowflake(env.DISCORD_GUILD_ID) || !snowflake(env.REQUEST_CHANNEL_ID) || !snowflake(env.REQUEST_ROLE_ID) || !env.DB) return reply("NAVCORE is not configured.");
+  if (i.guild_id !== env.DISCORD_GUILD_ID || i.channel_id !== env.REQUEST_CHANNEL_ID) return reply("This command is not available here.");
+  const user = i.member?.user?.id;
+  if (!snowflake(user) || !snowflake(i.id)) return reply("Invalid member.");
+  if (i.type === 2 && i.data?.name === "navcore-panel") {
+    let admin = false;
+    try { admin = (BigInt(i.member?.permissions ?? "0") & 8n) === 8n; } catch {}
+    return admin ? panel() : reply("Only administrators may publish this panel.");
+  }
+  if (!i.member?.roles?.includes(env.REQUEST_ROLE_ID)) return reply("You do not have permission to submit requests.");
+  try {
+    // D1 batch is transactional. Conditional insert handles concurrent requests and replay.
+    const result = await env.DB.batch([
+      env.DB.prepare(`INSERT OR IGNORE INTO access_requests(interaction_id,guild_id,discord_user_id)
+        SELECT ?1,?2,?3 WHERE NOT EXISTS (
+          SELECT 1 FROM access_requests WHERE guild_id=?2 AND discord_user_id=?3
+          AND created_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now','-5 minutes'))
+        AND (SELECT COUNT(*) FROM access_requests WHERE guild_id=?2 AND discord_user_id=?3
+          AND created_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 day')) < 5`).bind(i.id,i.guild_id,user),
+      env.DB.prepare(`INSERT INTO audit_logs(interaction_id,actor_id,event_type)
+        SELECT interaction_id,discord_user_id,'request_created' FROM access_requests
+        WHERE interaction_id=?1 AND guild_id=?2 AND discord_user_id=?3
+        AND NOT EXISTS(SELECT 1 FROM audit_logs WHERE interaction_id=?1 AND event_type='request_created')`).bind(i.id,i.guild_id,user)
+    ]);
+    if (result[0]?.meta.changes !== 1) return reply("Request already recorded or rate limit reached. Please try later.");
+    return reply("Your inquiry has been recorded for the account owner.");
+  } catch {
+    return reply("Unable to record your inquiry. Please try again later.");
+  }
 }
 
 function hex(value: string, bytes: number): Uint8Array<ArrayBuffer> {
@@ -28,7 +82,7 @@ export async function verifyDiscord(request: Request, body: Uint8Array<ArrayBuff
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const path = new URL(request.url).pathname;
-    if (path === "/health" && request.method === "GET") return Response.json({status:"ok", stage:"02A"});
+    if (path === "/health" && request.method === "GET") return Response.json({status:"ok", stage:"03A"});
     if (path !== "/interactions") return new Response("Not found", {status:404});
     if (request.method !== "POST") return new Response("Method not allowed", {status:405, headers:{Allow:"POST"}});
     if (!env.DISCORD_PUBLIC_KEY) return new Response("Not configured", {status:503});
@@ -50,6 +104,11 @@ export default {
     let interaction: unknown;
     try { interaction = JSON.parse(new TextDecoder().decode(body)); } catch { return new Response("Bad JSON",{status:400}); }
     if (interaction && typeof interaction === "object" && "type" in interaction && interaction.type === 1) return Response.json({type:1});
+    if (interaction && typeof interaction === "object") {
+      const i = interaction as Interaction;
+      if ((i.type === 2 && i.data?.name === "navcore-panel") ||
+          (i.type === 3 && i.data?.custom_id === "navcore_request_v1")) return handleRequest(i, env);
+    }
     return new Response("Unsupported interaction",{status:400});
   }
 };
