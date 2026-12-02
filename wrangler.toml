@@ -5,5 +5,5 @@ compatibility_date = "2026-12-02"
 [[d1_databases]]
 binding = "DB"
 database_name = "navcore-access"
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "ea828030-cc8a-46f6-8a36-b29aca620a0c"
 migrations_dir = "migrations"
