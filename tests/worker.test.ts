@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import worker, {sendAuditLog} from "../src/index.ts";
+import worker, {sendAuditLog, startGmailWindow, INSERT_REQUEST_SQL} from "../src/index.ts";
 
 const pair = await crypto.subtle.generateKey("Ed25519", true, ["sign","verify"]) as CryptoKeyPair;
 const key = Buffer.from(await crypto.subtle.exportKey("raw",pair.publicKey)).toString("hex");
@@ -63,4 +63,38 @@ test("only successful insert schedules audit",async(t)=>{
   await worker.fetch(await signed(JSON.stringify(click)),config,ctx);
   await Promise.all(pending);
   assert.equal(calls,1);
+});
+
+test("request SQL enforces global and personal cooldown, no daily limit",async()=>{
+  const {DatabaseSync}=await import("node:sqlite");
+  const d=new DatabaseSync(":memory:");
+  d.exec("CREATE TABLE access_requests(interaction_id TEXT PRIMARY KEY,guild_id TEXT,discord_user_id TEXT,created_at TEXT)");
+  const insert=d.prepare(INSERT_REQUEST_SQL);
+  const base=Date.parse("2026-12-02T00:00:00Z");
+  const run=(i:string,u:string,minutes:number)=>Number(insert.run(i,guild,u,new Date(base+minutes*60000).toISOString()).changes);
+  assert.equal(run("1",user,0),1);
+  assert.equal(run("2","other",0),0);
+  assert.equal(run("3","other",2.99),0);
+  assert.equal(run("4","other",3),1);
+  assert.equal(run("5",user,4),0);
+  assert.equal(run("6",user,6),1);
+  for(let n=1;n<=8;n++) assert.equal(run("later"+n,user,6+n*5),1);
+  assert.equal(run("1",user,60),0);
+  d.close();
+});
+test("Gmail trigger sends signed request metadata only",async()=>{
+ const config={...env,GMAIL_WEBAPP_URL:"https://script.google.com/macros/s/test/exec",GMAIL_MONITOR_SECRET:"a".repeat(64)};
+ const start=Date.now();
+ const fake:typeof fetch=async(input,init)=>{
+   assert.equal(input,config.GMAIL_WEBAPP_URL);
+   const body=JSON.parse(String(init?.body));
+   assert.deepEqual(Object.keys(body).sort(),["id","signature","start"]);
+   assert.equal(body.id,id);assert.equal(body.start,start);assert.match(body.signature,/^[0-9a-f]{64}$/);
+   return Response.json({ok:true});
+ };
+ assert.equal(await startGmailWindow(config,id,start,fake),true);
+});
+test("Gmail trigger rejects non-Google URL",async()=>{
+ const fake:typeof fetch=async()=>{throw Error("Unexpected network call");};
+ assert.equal(await startGmailWindow({...env,GMAIL_WEBAPP_URL:"https://example.com",GMAIL_MONITOR_SECRET:"a".repeat(64)},id,Date.now(),fake),false);
 });

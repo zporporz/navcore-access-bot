@@ -2,7 +2,8 @@
 const ADMIN_CHANNEL_ID = '1577627560928346112';
 const SENDER = 'noreply@auth.navigraph.com';
 const SUBJECT = 'Navigraph access code';
-const WINDOW_MS = 60 * 60 * 1000;
+const WINDOW_MS = 3 * 60 * 1000;
+const RETRY_MS = 15 * 60 * 1000;
 
 function webhookUrl_() {
   const url = PropertiesService.getScriptProperties().getProperty('DISCORD_ADMIN_WEBHOOK') || '';
@@ -37,58 +38,94 @@ function testNotification() {
     'Admin notification connection is working. No email content or authentication codes are transmitted.',Date.now());
 }
 
-function installMonitor() {
-  verifiedWebhook_();
-  const lock = LockService.getScriptLock();
-  lock.waitLock(10000);
-  try {
-    const props = PropertiesService.getScriptProperties();
-    // First installation starts at the current time, not the existing inbox backlog.
-    if (!props.getProperty('MONITOR_STARTED_MS')) props.setProperty('MONITOR_STARTED_MS',String(Date.now()));
-    ScriptApp.getProjectTriggers().filter(t=>t.getHandlerFunction()==='checkNavigraphMail')
-      .forEach(t=>ScriptApp.deleteTrigger(t));
-    ScriptApp.newTrigger('checkNavigraphMail').timeBased().everyMinutes(1).create();
-  } finally { lock.releaseLock(); }
+// Only a signed, fresh request accepted by NAVCORE can create a scan window.
+function result_(ok) {
+  return ContentService.createTextOutput(JSON.stringify({ok:ok})).setMimeType(ContentService.MimeType.JSON);
 }
-
-function checkNavigraphMail() {
-  const lock = LockService.getScriptLock();
-  if (!lock.tryLock(1000)) return;
+function signedWindow_(p, secret, now) {
+  if (!/^[a-f0-9]{64}$/i.test(secret||'') || !p || typeof p.id!=='string' ||
+      !/^[0-9]{17,20}$/.test(p.id) || !Number.isSafeInteger(p.start) ||
+      p.start > now + 10000 || p.start < now - WINDOW_MS ||
+      typeof p.signature!=='string' || !/^[a-f0-9]{64}$/.test(p.signature)) return false;
+  const expected=Utilities.computeHmacSha256Signature(p.id+'.'+p.start,secret)
+    .map(x=>(x&255).toString(16).padStart(2,'0')).join('');
+  let diff=0;
+  for(let i=0;i<64;i++) diff|=expected.charCodeAt(i)^p.signature.charCodeAt(i);
+  return diff===0;
+}
+function schedule_() {
+  const handler='checkNavigraphMail';
+  const existing=ScriptApp.getProjectTriggers().filter(t=>t.getHandlerFunction()===handler);
+  if (!existing.length) ScriptApp.newTrigger(handler).timeBased().after(60000).create();
+}
+function doPost(e) {
+  let p;
+  try {if (!e || !e.postData || e.postData.contents.length>2048) return result_(false); p=JSON.parse(e.postData.contents);}
+  catch (_) {return result_(false);}
+  const props=PropertiesService.getScriptProperties();
+  if (!signedWindow_(p,props.getProperty('GMAIL_MONITOR_SECRET'),Date.now())) return result_(false);
+  const lock=LockService.getScriptLock();
+  if (!lock.tryLock(10000)) return result_(false);
   try {
-    const props = PropertiesService.getScriptProperties();
-    const start = Number(props.getProperty('MONITOR_STARTED_MS'));
-    if (!start) throw new Error('Run installMonitor first.');
-    const now = Date.now();
-    const since = Math.max(start,now-WINDOW_MS);
-    const url = verifiedWebhook_();
-    const all = props.getProperties();
-    Object.keys(all).filter(k=>k.startsWith('seen:') && Number(all[k])<now-2*WINDOW_MS)
-      .forEach(k=>props.deleteProperty(k));
-    let token;
-    do {
-      const page = Gmail.Users.Messages.list('me',{
-        q:'from:'+SENDER+' subject:"'+SUBJECT+'" after:'+Math.floor(since/1000),
-        maxResults:100,pageToken:token,fields:'messages(id),nextPageToken'
-      });
-      for (const item of (page.messages||[])) {
-        const key = 'seen:'+item.id;
-        if (props.getProperty(key)) continue;
-        const m = Gmail.Users.Messages.get('me',item.id,{
-          format:'metadata',metadataHeaders:['From','Subject'],
-          fields:'internalDate,payload(headers(name,value))'
-        });
-        const received = Number(m.internalDate);
-        if (!Number.isFinite(received)||received<since||received>now) continue;
-        const h = Object.fromEntries((m.payload.headers||[]).map(x=>[x.name.toLowerCase(),x.value]));
-        const raw = (h.from||'').trim();
-        const match = raw.match(/<([^<>]+)>$/);
-        const sender = (match?match[1]:raw).toLowerCase();
-        if (sender!==SENDER || (h.subject||'').trim()!==SUBJECT) continue;
-        postNotice_(url,'NAVCORE | Navigraph Security Notice',
-          'A new Navigraph sign-in verification email arrived. Review it directly in your own Gmail account. This notice does not identify the person attempting to sign in.',received);
-        props.setProperty(key,String(now));
-      }
-      token=page.nextPageToken;
-    } while(token);
-  } finally { lock.releaseLock(); }
+    const key='window:'+p.id;
+    if (!props.getProperty(key)) props.setProperty(key,JSON.stringify({start:p.start,end:p.start+WINDOW_MS,done:false}));
+    // Even a retry can restore a missing trigger; completed windows cannot be reopened.
+    if (!JSON.parse(props.getProperty(key)).done) schedule_();
+    return result_(true);
+  } finally {lock.releaseLock();}
+}
+function prepareMonitor() {
+  verifiedWebhook_();
+  if (!/^[a-f0-9]{64}$/i.test(PropertiesService.getScriptProperties().getProperty('GMAIL_MONITOR_SECRET')||'')) throw new Error('Configure GMAIL_MONITOR_SECRET.');
+  // No recurring trigger is installed.
+  ScriptApp.getProjectTriggers().filter(t=>t.getHandlerFunction()==='checkNavigraphMail').forEach(t=>ScriptApp.deleteTrigger(t));
+}
+function scanWindow_(props,w) {
+  const until=Math.min(Date.now(),w.end);
+  if (until<w.start) return;
+  let url,token;
+  do {
+    const page=Gmail.Users.Messages.list('me',{
+      q:'from:'+SENDER+' subject:"'+SUBJECT+'" after:'+Math.floor(w.start/1000)+' before:'+Math.ceil((until+1000)/1000),
+      maxResults:100,pageToken:token,fields:'messages(id),nextPageToken'
+    });
+    for(const item of (page.messages||[])){
+      const key='seen:'+item.id;
+      if(props.getProperty(key)) continue;
+      const m=Gmail.Users.Messages.get('me',item.id,{format:'metadata',metadataHeaders:['From','Subject'],fields:'internalDate,payload(headers(name,value))'});
+      const received=Number(m.internalDate);
+      if(!Number.isFinite(received)||received<w.start||received>=w.end||received>until) continue;
+      const h=Object.fromEntries((m.payload.headers||[]).map(x=>[x.name.toLowerCase(),x.value]));
+      const raw=(h.from||'').trim(),match=raw.match(/<([^<>]+)>$/);
+      if((match?match[1]:raw).toLowerCase()!==SENDER || (h.subject||'').trim()!==SUBJECT) continue;
+      if(!url) url=verifiedWebhook_();
+      postNotice_(url,'NAVCORE | Navigraph Security Notice','A new Navigraph sign-in verification email arrived during a request window. Review it directly in your own Gmail account. Timing does not identify who attempted to sign in.',received);
+      props.setProperty(key,String(Date.now()));
+    }
+    token=page.nextPageToken;
+  } while(token);
+}
+function checkNavigraphMail(e) {
+  const lock=LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    // Remove the fired one-shot trigger (and any stale duplicate) before scheduling another.
+    ScriptApp.getProjectTriggers().filter(t=>t.getHandlerFunction()==='checkNavigraphMail').forEach(t=>ScriptApp.deleteTrigger(t));
+    const props=PropertiesService.getScriptProperties(),all=props.getProperties(),now=Date.now();
+    let pending=false;
+    for(const key of Object.keys(all)){
+      if(key.startsWith('seen:') && Number(all[key])<now-24*60*60*1000) props.deleteProperty(key);
+      if(!key.startsWith('window:')) continue;
+      const w=JSON.parse(all[key]);
+      if(w.end<now-24*60*60*1000){props.deleteProperty(key);continue;}
+      if(w.done) continue;
+      if(now>w.end+RETRY_MS){w.done=true;props.setProperty(key,JSON.stringify(w));continue;}
+      try {
+        scanWindow_(props,w);
+        if(now>=w.end){w.done=true;props.setProperty(key,JSON.stringify(w));}
+        else pending=true;
+      } catch (_) {pending=true;console.warn('NAVCORE window scan failed');}
+    }
+    if(pending) schedule_();
+  } finally {lock.releaseLock();}
 }

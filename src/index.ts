@@ -13,6 +13,8 @@ export interface Env {
   DB?: Database;
   LOG_CHANNEL_ID?: string;
   DISCORD_BOT_TOKEN?: string;
+  GMAIL_WEBAPP_URL?: string;
+  GMAIL_MONITOR_SECRET?: string;
 }
 type Interaction = {
   type?: number; id?: string; guild_id?: string; channel_id?: string;
@@ -64,6 +66,33 @@ export async function sendAuditLog(env: Env, user: string, requestId: string, se
   }
 }
 
+export const INSERT_REQUEST_SQL = `INSERT OR IGNORE INTO access_requests(interaction_id,guild_id,discord_user_id,created_at)
+ SELECT ?1,?2,?3,?4 WHERE NOT EXISTS (
+ SELECT 1 FROM access_requests WHERE guild_id=?2 AND (
+ created_at > strftime('%Y-%m-%dT%H:%M:%fZ',?4,'-3 minutes')
+ OR (discord_user_id=?3 AND created_at > strftime('%Y-%m-%dT%H:%M:%fZ',?4,'-5 minutes'))
+ ))`;
+export async function startGmailWindow(env: Env, id: string, start: number, send: typeof fetch = fetch): Promise<boolean> {
+  if (!env.GMAIL_WEBAPP_URL || !/^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec$/.test(env.GMAIL_WEBAPP_URL) ||
+      !env.GMAIL_MONITOR_SECRET || !/^[a-f0-9]{64}$/i.test(env.GMAIL_MONITOR_SECRET) || !snowflake(id)) return false;
+  const message = id + "." + start;
+  try {
+    const key = await crypto.subtle.importKey("raw",new TextEncoder().encode(env.GMAIL_MONITOR_SECRET),{name:"HMAC",hash:"SHA-256"},false,["sign"]);
+    const signature = Array.from(new Uint8Array(await crypto.subtle.sign("HMAC",key,new TextEncoder().encode(message))),b=>b.toString(16).padStart(2,"0")).join("");
+    const signal=AbortSignal.timeout(15000);
+    let response=await send(env.GMAIL_WEBAPP_URL,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id,start,signature}),redirect:"manual",signal});
+    if ([301,302,303].includes(response.status)) {
+      const location=response.headers.get("Location");
+      if (!location || new URL(location).origin!=="https://script.googleusercontent.com") return false;
+      await response.body?.cancel();
+      response=await send(location,{method:"GET",redirect:"error",signal});
+    }
+    if (!response.ok) return false;
+    const result=await response.json() as {ok?:boolean};
+    return result.ok===true;
+  } catch { return false; }
+}
+
 async function handleRequest(i: Interaction, env: Env, ctx?: BackgroundContext): Promise<Response> {
   if (!snowflake(env.DISCORD_GUILD_ID) || !snowflake(env.REQUEST_CHANNEL_ID) || !snowflake(env.REQUEST_ROLE_ID) || !env.DB) return reply("NAVCORE is not configured.");
   if (i.guild_id !== env.DISCORD_GUILD_ID || i.channel_id !== env.REQUEST_CHANNEL_ID) return reply("This command is not available here.");
@@ -77,20 +106,17 @@ async function handleRequest(i: Interaction, env: Env, ctx?: BackgroundContext):
   if (!i.member?.roles?.includes(env.REQUEST_ROLE_ID)) return reply("You do not have permission to submit requests.");
   try {
     // D1 batch is transactional. Conditional insert handles concurrent requests and replay.
+    const acceptedAt = Date.now();
     const result = await env.DB.batch([
-      env.DB.prepare(`INSERT OR IGNORE INTO access_requests(interaction_id,guild_id,discord_user_id)
-        SELECT ?1,?2,?3 WHERE NOT EXISTS (
-          SELECT 1 FROM access_requests WHERE guild_id=?2 AND discord_user_id=?3
-          AND created_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now','-5 minutes'))
-        AND (SELECT COUNT(*) FROM access_requests WHERE guild_id=?2 AND discord_user_id=?3
-          AND created_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now','-1 day')) < 5`).bind(i.id,i.guild_id,user),
+      env.DB.prepare(INSERT_REQUEST_SQL).bind(i.id,i.guild_id,user,new Date(acceptedAt).toISOString()),
       env.DB.prepare(`INSERT INTO audit_logs(interaction_id,actor_id,event_type)
         SELECT interaction_id,discord_user_id,'request_created' FROM access_requests
         WHERE interaction_id=?1 AND guild_id=?2 AND discord_user_id=?3
         AND NOT EXISTS(SELECT 1 FROM audit_logs WHERE interaction_id=?1 AND event_type='request_created')`).bind(i.id,i.guild_id,user)
     ]);
-    if (result[0]?.meta.changes !== 1) return reply("Request already recorded or rate limit reached. Please try later.");
+    if (result[0]?.meta.changes !== 1) return reply("Another request is active, or your personal cooldown is active. Server cooldown: 3 minutes; personal cooldown: 5 minutes. Please try again later.");
     if (ctx && env.DISCORD_BOT_TOKEN && env.LOG_CHANNEL_ID) ctx.waitUntil(sendAuditLog(env,user,i.id));
+    if (ctx && env.GMAIL_WEBAPP_URL && env.GMAIL_MONITOR_SECRET) ctx.waitUntil(startGmailWindow(env,i.id,acceptedAt).then(ok=>{if(!ok) console.warn("NAVCORE Gmail window could not be scheduled",i.id);}));
     return reply("Your inquiry has been recorded for the account owner.");
   } catch {
     return reply("Unable to record your inquiry. Please try again later.");
@@ -123,7 +149,7 @@ export async function verifyDiscord(request: Request, body: Uint8Array<ArrayBuff
 export default {
   async fetch(request: Request, env: Env, ctx?: BackgroundContext): Promise<Response> {
     const path = new URL(request.url).pathname;
-    if (path === "/health" && request.method === "GET") return Response.json({status:"ok", stage:"04A"});
+    if (path === "/health" && request.method === "GET") return Response.json({status:"ok", stage:"05A"});
     if (path !== "/interactions") return new Response("Not found", {status:404});
     if (request.method !== "POST") return new Response("Method not allowed", {status:405, headers:{Allow:"POST"}});
     if (!env.DISCORD_PUBLIC_KEY) return new Response("Not configured", {status:503});
