@@ -176,10 +176,10 @@ function prepareDemo() {
 function demoEmbeds_(items,w) {
   const sorted=items.slice().sort((a,b)=>a.received-b.received || a.id.localeCompare(b.id));
   const latest=sorted[sorted.length-1];
-  const row=(x,n)=>'**#'+n+' · '+x.ref+'**\n<t:'+Math.floor(x.received/1000)+':T>';
-  const embeds=[{title:'NAVCORE | Simulation Results',description:'Synthetic test data only. '+sorted.length+' result(s).\nRequest: <t:'+Math.floor(w.start/1000)+':T>',color:65535}];
-  if(sorted.length>1) embeds.push({title:'Earlier references',description:sorted.slice(0,-1).map((x,i)=>row(x,i+1)).join('\n\n'),color:8421504});
-  embeds.push({title:'🔴 Latest reference',description:row(latest,sorted.length),color:16724787,timestamp:new Date(latest.received).toISOString()});
+  const row=(x,n)=>'**ลำดับที่ '+n+' · '+x.ref+'**\nได้รับเมื่อ <t:'+Math.floor(x.received/1000)+':T>';
+  const embeds=[{title:'NAVCORE | ผลการทดสอบ',description:'ข้อมูลจำลองเท่านั้น • พบ '+sorted.length+' รายการ\nเวลาที่ขอ: <t:'+Math.floor(w.start/1000)+':T>',color:65535}];
+  if(sorted.length>1) embeds.push({title:'รายการก่อนหน้า',description:sorted.slice(0,-1).map((x,i)=>row(x,i+1)).join('\n\n'),color:8421504});
+  embeds.push({title:'🔴 รายการล่าสุด',description:row(latest,sorted.length),color:16724787,timestamp:new Date(latest.received).toISOString()});
   return embeds;
 }
 function scanDemo_(props,w,windowKey) {
@@ -215,7 +215,7 @@ function scanDemo_(props,w,windowKey) {
     const combined=items.concat(newItems).sort((a,b)=>a.received-b.received || a.id.localeCompare(b.id));
     const retained=combined.slice(-20);
     const embeds=demoEmbeds_(retained,w);
-    if(combined.length>20) embeds[0].description+='\nShowing the newest 20 references.';
+    if(combined.length>20) embeds[0].description+='\nแสดงเฉพาะ 20 รายการล่าสุด';
     phase='webhook verification';
     const url=demoWebhook_();
     const prior=typeof w.demoMessageId==='string' && /^[0-9]{17,20}$/.test(w.demoMessageId)?w.demoMessageId:null;
