@@ -11,6 +11,8 @@ export interface Env {
   REQUEST_CHANNEL_ID?: string;
   REQUEST_ROLE_ID?: string;
   DB?: Database;
+  LOG_CHANNEL_ID?: string;
+  DISCORD_BOT_TOKEN?: string;
 }
 type Interaction = {
   type?: number; id?: string; guild_id?: string; channel_id?: string;
@@ -24,7 +26,45 @@ const panel = () => Response.json({type:4,data:{
   components:[{type:1,components:[{type:2,style:1,label:"Request Access",custom_id:"navcore_request_v1"}]}],
   allowed_mentions:{parse:[]}
 }});
-async function handleRequest(i: Interaction, env: Env): Promise<Response> {
+interface BackgroundContext {
+  waitUntil(promise: Promise<unknown>): void;
+}
+export async function sendAuditLog(env: Env, user: string, requestId: string, send: typeof fetch = fetch): Promise<boolean> {
+  if (!snowflake(env.LOG_CHANNEL_ID) || !env.DISCORD_BOT_TOKEN || !snowflake(user) || !snowflake(requestId)) return false;
+  const timestamp = Number((BigInt(requestId) >> 22n) + 1420070400000n);
+  const body = {
+    embeds: [{
+      title: "NAVCORE | New Access Request",
+      description: "An access inquiry was recorded. This is not proof of a login.",
+      color: 65535,
+      fields: [
+        {name:"Requested by",value:"<@"+user+">",inline:true},
+        {name:"Discord User ID",value:user,inline:true},
+        {name:"Request time",value:"<t:"+Math.floor(timestamp/1000)+":F>"},
+        {name:"Status",value:"Pending",inline:true},
+        {name:"Request ID",value:requestId}
+      ],
+      timestamp:new Date(timestamp).toISOString()
+    }],
+    allowed_mentions:{parse:[]},
+    nonce:requestId,
+    enforce_nonce:true
+  };
+  try {
+    const response = await send("https://discord.com/api/v10/channels/"+env.LOG_CHANNEL_ID+"/messages",{
+      method:"POST",headers:{Authorization:"Bot "+env.DISCORD_BOT_TOKEN,"Content-Type":"application/json"},
+      body:JSON.stringify(body),signal:AbortSignal.timeout(5000)
+    });
+    if (!response.ok) console.warn("NAVCORE audit delivery failed",response.status,requestId);
+    await response.body?.cancel();
+    return response.ok;
+  } catch {
+    console.warn("NAVCORE audit delivery failed",requestId);
+    return false;
+  }
+}
+
+async function handleRequest(i: Interaction, env: Env, ctx?: BackgroundContext): Promise<Response> {
   if (!snowflake(env.DISCORD_GUILD_ID) || !snowflake(env.REQUEST_CHANNEL_ID) || !snowflake(env.REQUEST_ROLE_ID) || !env.DB) return reply("NAVCORE is not configured.");
   if (i.guild_id !== env.DISCORD_GUILD_ID || i.channel_id !== env.REQUEST_CHANNEL_ID) return reply("This command is not available here.");
   const user = i.member?.user?.id;
@@ -50,6 +90,7 @@ async function handleRequest(i: Interaction, env: Env): Promise<Response> {
         AND NOT EXISTS(SELECT 1 FROM audit_logs WHERE interaction_id=?1 AND event_type='request_created')`).bind(i.id,i.guild_id,user)
     ]);
     if (result[0]?.meta.changes !== 1) return reply("Request already recorded or rate limit reached. Please try later.");
+    if (ctx && env.DISCORD_BOT_TOKEN && env.LOG_CHANNEL_ID) ctx.waitUntil(sendAuditLog(env,user,i.id));
     return reply("Your inquiry has been recorded for the account owner.");
   } catch {
     return reply("Unable to record your inquiry. Please try again later.");
@@ -80,9 +121,9 @@ export async function verifyDiscord(request: Request, body: Uint8Array<ArrayBuff
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, ctx?: BackgroundContext): Promise<Response> {
     const path = new URL(request.url).pathname;
-    if (path === "/health" && request.method === "GET") return Response.json({status:"ok", stage:"03A"});
+    if (path === "/health" && request.method === "GET") return Response.json({status:"ok", stage:"04A"});
     if (path !== "/interactions") return new Response("Not found", {status:404});
     if (request.method !== "POST") return new Response("Method not allowed", {status:405, headers:{Allow:"POST"}});
     if (!env.DISCORD_PUBLIC_KEY) return new Response("Not configured", {status:503});
@@ -107,7 +148,7 @@ export default {
     if (interaction && typeof interaction === "object") {
       const i = interaction as Interaction;
       if ((i.type === 2 && i.data?.name === "navcore-panel") ||
-          (i.type === 3 && i.data?.custom_id === "navcore_request_v1")) return handleRequest(i, env);
+          (i.type === 3 && i.data?.custom_id === "navcore_request_v1")) return handleRequest(i, env, ctx);
     }
     return new Response("Unsupported interaction",{status:400});
   }
