@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import worker, {sendAuditLog, startGmailWindow, INSERT_REQUEST_SQL} from "../src/index.ts";
+import worker, {sendAuditLog, startGmailWindow, INSERT_REQUEST_SQL, COOLDOWN_SQL, cooldownMessage} from "../src/index.ts";
 
 const pair = await crypto.subtle.generateKey("Ed25519", true, ["sign","verify"]) as CryptoKeyPair;
 const key = Buffer.from(await crypto.subtle.exportKey("raw",pair.publicKey)).toString("hex");
@@ -23,12 +23,12 @@ const db={prepare(_sql:string){return {bind(..._args:string[]){return this;}};},
 const env={DISCORD_PUBLIC_KEY:key,DISCORD_GUILD_ID:guild,REQUEST_CHANNEL_ID:channel,REQUEST_ROLE_ID:role,DB:db};
 const click={type:3,id,guild_id:guild,channel_id:channel,member:{user:{id:user},roles:[role],permissions:"0"},data:{custom_id:"navcore_request_v1"}};
 async function invoke(i:unknown, config=env) {return (await worker.fetch(await signed(JSON.stringify(i)),config)).json() as Promise<{type:number;data:{content?:string;flags?:number;components?:unknown[]}}>;}
-test("authorized request recorded privately",async()=>{const before=writes; const response=await invoke(click);assert.equal(response.data.flags,64);assert.match(response.data.content??"",/recorded/);assert.equal(writes,before+1);});
-test("wrong role denied",async()=>{const before=writes;assert.match((await invoke({...click,member:{...click.member,roles:[]}})).data.content??"",/permission/);assert.equal(writes,before);});
-test("wrong guild denied",async()=>{const before=writes;assert.match((await invoke({...click,guild_id:"999999999999999999"})).data.content??"",/not available/);assert.equal(writes,before);});
-test("wrong channel denied",async()=>{const before=writes;assert.match((await invoke({...click,channel_id:"999999999999999999"})).data.content??"",/not available/);assert.equal(writes,before);});
-test("missing configuration denied",async()=>assert.match((await invoke(click,{...env,REQUEST_ROLE_ID:""})).data.content??"",/not configured/));
-test("panel admin only",async()=>{const cmd={...click,type:2,data:{name:"navcore-panel"}};assert.match((await invoke(cmd)).data.content??"",/administrators/);assert.ok((await invoke({...cmd,member:{...cmd.member,permissions:"8"}})).data.components);});
+test("authorized request recorded privately",async()=>{const before=writes; const response=await invoke(click);assert.equal(response.data.flags,64);assert.match(response.data.content??"",/บันทึกคำขอเรียบร้อย/);assert.equal(writes,before+1);});
+test("wrong role denied",async()=>{const before=writes;assert.match((await invoke({...click,member:{...click.member,roles:[]}})).data.content??"",/ไม่มีสิทธิ์/);assert.equal(writes,before);});
+test("wrong guild denied",async()=>{const before=writes;assert.match((await invoke({...click,guild_id:"999999999999999999"})).data.content??"",/ไม่สามารถใช้คำสั่งในห้องนี้/);assert.equal(writes,before);});
+test("wrong channel denied",async()=>{const before=writes;assert.match((await invoke({...click,channel_id:"999999999999999999"})).data.content??"",/ไม่สามารถใช้คำสั่งในห้องนี้/);assert.equal(writes,before);});
+test("missing configuration denied",async()=>assert.match((await invoke(click,{...env,REQUEST_ROLE_ID:""})).data.content??"",/ตั้งค่าไม่ครบ/));
+test("panel admin only",async()=>{const cmd={...click,type:2,data:{name:"navcore-panel"}};assert.match((await invoke(cmd)).data.content??"",/ผู้ดูแลระบบ/);assert.ok((await invoke({...cmd,member:{...cmd.member,permissions:"8"}})).data.components);});
 
 test("audit sends only request metadata to configured channel",async()=>{
   const fake:typeof fetch=async(input,init)=>{
@@ -39,7 +39,7 @@ test("audit sends only request metadata to configured channel",async()=>{
     assert.equal(body.enforce_nonce,true);
     assert.equal(body.nonce,id);
     assert.equal(body.embeds[0].fields[1].value,user);
-    assert.equal(body.embeds[0].fields[3].value,"Pending");
+    assert.equal(body.embeds[0].fields[3].value,"รอดำเนินการ");
     return new Response(null,{status:201});
   };
   assert.equal(await sendAuditLog({...env,LOG_CHANNEL_ID:channel,DISCORD_BOT_TOKEN:"test-only"},user,id,fake),true);
@@ -97,4 +97,27 @@ test("Gmail trigger sends signed request metadata only",async()=>{
 test("Gmail trigger rejects non-Google URL",async()=>{
  const fake:typeof fetch=async()=>{throw Error("Unexpected network call");};
  assert.equal(await startGmailWindow({...env,GMAIL_WEBAPP_URL:"https://example.com",GMAIL_MONITOR_SECRET:"a".repeat(64)},id,Date.now(),fake),false);
+});
+
+test("cooldown feedback reports both limits and chooses later expiry",()=>{
+  const now=Date.parse("2026-12-02T00:03:00Z");
+  const msg=cooldownMessage({global_at:"2026-12-02T00:02:00.000Z",personal_at:"2026-12-02T00:00:30.000Z"},now);
+  assert.match(msg,/ทั้งเซิร์ฟเวอร์: 2 นาที 0 วินาที/);
+  assert.match(msg,/ส่วนตัว: 2 นาที 30 วินาที/);
+  assert.ok(msg.includes("<t:"+Date.parse("2026-12-02T00:05:30Z")/1000+":R>"));
+  assert.match(cooldownMessage(undefined,now),/คำขอซ้ำ/);
+  assert.doesNotMatch(cooldownMessage({global_at:"2026-12-02T00:00:00.000Z"},now),/ทั้งเซิร์ฟเวอร์/);
+});
+test("cooldown feedback keeps server and personal scope separate",async()=>{
+  const {DatabaseSync}=await import("node:sqlite");
+  const d=new DatabaseSync(":memory:");
+  d.exec("CREATE TABLE access_requests(interaction_id TEXT PRIMARY KEY,guild_id TEXT,discord_user_id TEXT,created_at TEXT)");
+  const put=d.prepare("INSERT INTO access_requests VALUES(?,?,?,?)");
+  put.run("1",guild,user,"2026-12-02T00:00:00.000Z");
+  put.run("2",guild,"other","2026-12-02T00:03:00.000Z");
+  put.run("3","otherguild",user,"2026-12-02T00:04:00.000Z");
+  const row=d.prepare(COOLDOWN_SQL).get({"?1":guild,"?2":user});
+  assert.equal(row?.global_at,"2026-12-02T00:03:00.000Z");
+  assert.equal(row?.personal_at,"2026-12-02T00:00:00.000Z");
+  d.close();
 });

@@ -3,7 +3,7 @@ interface Statement {
 }
 interface Database {
   prepare(sql: string): Statement;
-  batch(statements: Statement[]): Promise<{meta: {changes: number}}[]>;
+  batch(statements: Statement[]): Promise<{meta: {changes: number}; results?: {global_at?: string | null; personal_at?: string | null}[]}[]>;
 }
 export interface Env {
   DISCORD_PUBLIC_KEY?: string;
@@ -24,8 +24,8 @@ type Interaction = {
 const snowflake = (id: unknown): id is string => typeof id === "string" && /^[0-9]{17,20}$/.test(id);
 const reply = (content: string) => Response.json({type:4,data:{content,flags:64,allowed_mentions:{parse:[]}}});
 const panel = () => Response.json({type:4,data:{
-  embeds:[{title:"NAVCORE | Access Request",description:"Send an access inquiry to the account owner. Requests are audited. No authentication codes are distributed by this bot.",color:65535}],
-  components:[{type:1,components:[{type:2,style:1,label:"Request Access",custom_id:"navcore_request_v1"}]}],
+  embeds:[{title:"NAVCORE | ส่งคำขอ",description:"กดปุ่มเพื่อส่งคำขอ ระบบบันทึกประวัติคำขอทุกครั้ง\nพักทั้งเซิร์ฟเวอร์ 3 นาที • พักรายบุคคล 5 นาที\nระบบไม่แจกจ่ายรหัสยืนยันการเข้าสู่บัญชี",color:65535}],
+  components:[{type:1,components:[{type:2,style:1,label:"ส่งคำขอ",custom_id:"navcore_request_v1"}]}],
   allowed_mentions:{parse:[]}
 }});
 interface BackgroundContext {
@@ -36,15 +36,15 @@ export async function sendAuditLog(env: Env, user: string, requestId: string, se
   const timestamp = Number((BigInt(requestId) >> 22n) + 1420070400000n);
   const body = {
     embeds: [{
-      title: "NAVCORE | New Access Request",
-      description: "An access inquiry was recorded. This is not proof of a login.",
+      title: "NAVCORE | คำขอใหม่",
+      description: "บันทึกคำขอแล้ว ไม่ใช่หลักฐานยืนยันว่าใครเข้าสู่บัญชี",
       color: 65535,
       fields: [
-        {name:"Requested by",value:"<@"+user+">",inline:true},
-        {name:"Discord User ID",value:user,inline:true},
-        {name:"Request time",value:"<t:"+Math.floor(timestamp/1000)+":F>"},
-        {name:"Status",value:"Pending",inline:true},
-        {name:"Request ID",value:requestId}
+        {name:"ผู้ส่งคำขอ",value:"<@"+user+">",inline:true},
+        {name:"ไอดี Discord",value:user,inline:true},
+        {name:"เวลาที่ขอ",value:"<t:"+Math.floor(timestamp/1000)+":F>"},
+        {name:"สถานะ",value:"รอดำเนินการ",inline:true},
+        {name:"ไอดีคำขอ",value:requestId}
       ],
       timestamp:new Date(timestamp).toISOString()
     }],
@@ -72,6 +72,28 @@ export const INSERT_REQUEST_SQL = `INSERT OR IGNORE INTO access_requests(interac
  created_at > strftime('%Y-%m-%dT%H:%M:%fZ',?4,'-3 minutes')
  OR (discord_user_id=?3 AND created_at > strftime('%Y-%m-%dT%H:%M:%fZ',?4,'-5 minutes'))
  ))`;
+export const COOLDOWN_SQL = `SELECT MAX(created_at) AS global_at,
+ MAX(CASE WHEN discord_user_id=?2 THEN created_at END) AS personal_at
+ FROM access_requests WHERE guild_id=?1`;
+export function cooldownMessage(row: {global_at?: string | null; personal_at?: string | null} | undefined, now: number): string {
+  const expires=(value: string | null | undefined, ms: number) => {
+    const t=Date.parse(value ?? "");
+    return Number.isFinite(t) && t+ms>now ? t+ms : 0;
+  };
+  const global=expires(row?.global_at,180000);
+  const personal=expires(row?.personal_at,300000);
+  const remaining=(end: number)=> {
+    const secs=Math.max(0,Math.ceil((end-now)/1000));
+    return Math.floor(secs/60)+" นาที "+secs%60+" วินาที";
+  };
+  const ready=Math.max(global,personal);
+  if(!ready) return "คำขอนี้ไม่สามารถบันทึกได้ อาจเป็นคำขอซ้ำ กรุณาลองใหม่";
+  const lines=["⏳ ยังส่งคำขอไม่ได้"];
+  if(global) lines.push("ทั้งเซิร์ฟเวอร์: "+remaining(global));
+  if(personal) lines.push("ส่วนตัว: "+remaining(personal));
+  lines.push("ส่งคำขอใหม่ได้ <t:"+Math.ceil(ready/1000)+":R> (เวลา <t:"+Math.ceil(ready/1000)+":T>)");
+  return lines.join("\n");
+}
 export async function startGmailWindow(env: Env, id: string, start: number, send: typeof fetch = fetch): Promise<boolean> {
   if (!env.GMAIL_WEBAPP_URL || !/^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec$/.test(env.GMAIL_WEBAPP_URL) ||
       !env.GMAIL_MONITOR_SECRET || !/^[a-f0-9]{64}$/i.test(env.GMAIL_MONITOR_SECRET) || !snowflake(id)) return false;
@@ -94,16 +116,16 @@ export async function startGmailWindow(env: Env, id: string, start: number, send
 }
 
 async function handleRequest(i: Interaction, env: Env, ctx?: BackgroundContext): Promise<Response> {
-  if (!snowflake(env.DISCORD_GUILD_ID) || !snowflake(env.REQUEST_CHANNEL_ID) || !snowflake(env.REQUEST_ROLE_ID) || !env.DB) return reply("NAVCORE is not configured.");
-  if (i.guild_id !== env.DISCORD_GUILD_ID || i.channel_id !== env.REQUEST_CHANNEL_ID) return reply("This command is not available here.");
+  if (!snowflake(env.DISCORD_GUILD_ID) || !snowflake(env.REQUEST_CHANNEL_ID) || !snowflake(env.REQUEST_ROLE_ID) || !env.DB) return reply("ระบบ NAVCORE ยังตั้งค่าไม่ครบ");
+  if (i.guild_id !== env.DISCORD_GUILD_ID || i.channel_id !== env.REQUEST_CHANNEL_ID) return reply("ไม่สามารถใช้คำสั่งในห้องนี้ได้");
   const user = i.member?.user?.id;
-  if (!snowflake(user) || !snowflake(i.id)) return reply("Invalid member.");
+  if (!snowflake(user) || !snowflake(i.id)) return reply("ข้อมูลสมาชิกไม่ถูกต้อง");
   if (i.type === 2 && i.data?.name === "navcore-panel") {
     let admin = false;
     try { admin = (BigInt(i.member?.permissions ?? "0") & 8n) === 8n; } catch {}
-    return admin ? panel() : reply("Only administrators may publish this panel.");
+    return admin ? panel() : reply("เฉพาะผู้ดูแลระบบเท่านั้นที่สร้างแผงคำขอได้");
   }
-  if (!i.member?.roles?.includes(env.REQUEST_ROLE_ID)) return reply("You do not have permission to submit requests.");
+  if (!i.member?.roles?.includes(env.REQUEST_ROLE_ID)) return reply("คุณไม่มีสิทธิ์ส่งคำขอ");
   try {
     // D1 batch is transactional. Conditional insert handles concurrent requests and replay.
     const acceptedAt = Date.now();
@@ -112,14 +134,15 @@ async function handleRequest(i: Interaction, env: Env, ctx?: BackgroundContext):
       env.DB.prepare(`INSERT INTO audit_logs(interaction_id,actor_id,event_type)
         SELECT interaction_id,discord_user_id,'request_created' FROM access_requests
         WHERE interaction_id=?1 AND guild_id=?2 AND discord_user_id=?3
-        AND NOT EXISTS(SELECT 1 FROM audit_logs WHERE interaction_id=?1 AND event_type='request_created')`).bind(i.id,i.guild_id,user)
+        AND NOT EXISTS(SELECT 1 FROM audit_logs WHERE interaction_id=?1 AND event_type='request_created')`).bind(i.id,i.guild_id,user),
+      env.DB.prepare(COOLDOWN_SQL).bind(i.guild_id,user)
     ]);
-    if (result[0]?.meta.changes !== 1) return reply("Another request is active, or your personal cooldown is active. Server cooldown: 3 minutes; personal cooldown: 5 minutes. Please try again later.");
+    if (result[0]?.meta.changes !== 1) return reply(cooldownMessage(result[2]?.results?.[0],Date.now()));
     if (ctx && env.DISCORD_BOT_TOKEN && env.LOG_CHANNEL_ID) ctx.waitUntil(sendAuditLog(env,user,i.id));
     if (ctx && env.GMAIL_WEBAPP_URL && env.GMAIL_MONITOR_SECRET) ctx.waitUntil(startGmailWindow(env,i.id,acceptedAt).then(ok=>{if(!ok) console.warn("NAVCORE Gmail window could not be scheduled",i.id);}));
-    return reply("Your inquiry has been recorded for the account owner.");
+    return reply("บันทึกคำขอเรียบร้อยแล้ว");
   } catch {
-    return reply("Unable to record your inquiry. Please try again later.");
+    return reply("ไม่สามารถบันทึกคำขอได้ กรุณาลองใหม่");
   }
 }
 
@@ -149,7 +172,7 @@ export async function verifyDiscord(request: Request, body: Uint8Array<ArrayBuff
 export default {
   async fetch(request: Request, env: Env, ctx?: BackgroundContext): Promise<Response> {
     const path = new URL(request.url).pathname;
-    if (path === "/health" && request.method === "GET") return Response.json({status:"ok", stage:"05A"});
+    if (path === "/health" && request.method === "GET") return Response.json({status:"ok", stage:"07A"});
     if (path !== "/interactions") return new Response("Not found", {status:404});
     if (request.method !== "POST") return new Response("Method not allowed", {status:405, headers:{Allow:"POST"}});
     if (!env.DISCORD_PUBLIC_KEY) return new Response("Not configured", {status:503});
