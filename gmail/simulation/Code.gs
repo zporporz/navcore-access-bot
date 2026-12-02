@@ -151,8 +151,8 @@ function checkNavigraphMail(e) {
 }
 
 
-// Optional isolated demo: fixed synthetic subject format only.
-// No message body, snippet, arbitrary email content or login codes are forwarded.
+// Optional isolated demo: fixed synthetic subject or marked project-reference body.
+// No arbitrary email text, snippets, or login codes are forwarded.
 const DEMO_CHANNEL_ID = '1577627526782656653';
 function demoSender_(props) {
   const sender=(props.getProperty('DEMO_SENDER_EMAIL')||'').trim().toLowerCase();
@@ -174,6 +174,58 @@ function demoReference_(m, sender, start, end, until) {
   if((match?match[1]:from).toLowerCase()!==sender) return null;
   const ref=(h.subject||'').match(/^NAVCORE Simulation (DEMO-[A-Z0-9]{6,24})$/);
   return ref ? ref[1] : null;
+}
+// Synthetic project references only. Fixed subject, explicit demo marker,
+// and DEMO-prefixed project reference. Do not forward arbitrary email text.
+function demoBodyText_(html) {
+  return html
+    .replace(/<!--[\s\S]*?-->/g,'')
+    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi,'')
+    .replace(/<\/?(?:p|div|br|tr|td|th|h[1-6]|li|table)\b[^>]*>/gi,'\n')
+    .replace(/<[^>]*>/g,'')
+    .replace(/&nbsp;|&#160;|&#xA0;/gi,' ')
+    .replace(/&amp;/gi,'&');
+}
+function demoBodyReference_(text) {
+  if(typeof text!=='string' || text.length>131072) return null;
+  const lines=text.replace(/\r\n?/g,'\n').split('\n').map(x=>x.trim()).filter(Boolean);
+  if(!lines.includes('NAVCORE DEMO ONLY')) return null;
+  const found=[];
+  for(let i=0;i<lines.length;i++){
+    const same=lines[i].match(/^Project reference:\s*(DEMO-[A-Z0-9]{6,24})$/);
+    if(same) found.push(same[1]);
+    else if(lines[i]==='Project reference:' && /^DEMO-[A-Z0-9]{6,24}$/.test(lines[i+1]||'')) found.push(lines[i+1]);
+  }
+  return found.length===1 ? found[0] : null;
+}
+function demoBodyFromMessage_(id) {
+  const full=Gmail.Users.Messages.get('me',id,{format:'full',fields:'payload'});
+  const found=new Set();
+  let partCount=0;
+  function visit(part,depth) {
+    if(!part || depth>8 || ++partCount>60) return;
+    if(part.filename || (part.headers||[]).some(h=>String(h.name).toLowerCase()==='content-disposition' && /^\s*attachment\b/i.test(h.value))) return;
+    if(/^multipart\/(?:alternative|mixed|related)$/i.test(part.mimeType||'')){
+      for(const child of (part.parts||[])) visit(child,depth+1);
+      return;
+    }
+    if(!/^text\/(?:plain|html)$/i.test(part.mimeType||'')) return;
+    const data=part.body?.data;
+    if(typeof data!=='string'||data.length>180000||Number(part.body.size)>131072) return;
+    const bytes=Utilities.base64DecodeWebSafe(data+'='.repeat((4-data.length%4)%4));
+    const text=Utilities.newBlob(bytes).getDataAsString('UTF-8');
+    const ref=demoBodyReference_(/^text\/html$/i.test(part.mimeType)?demoBodyText_(text):text);
+    if(ref) found.add(ref);
+  }
+  visit(full?.payload,0);
+  return found.size===1 ? Array.from(found)[0] : null;
+}
+function isDemoBodyEnvelope_(m,sender,start,end,until) {
+  const received=Number(m.internalDate);
+  if(!Number.isFinite(received)||received<start||received>=end||received>until) return false;
+  const h=Object.fromEntries((m.payload?.headers||[]).map(x=>[x.name.toLowerCase(),x.value]));
+  const from=(h.from||'').trim(),match=from.match(/<([^<>]+)>$/);
+  return (match?match[1]:from).toLowerCase()===sender && h.subject==='NAVCORE Simulation';
 }
 function prepareDemo() {
   const props=PropertiesService.getScriptProperties();
@@ -211,7 +263,11 @@ function scanDemo_(props,w,windowKey) {
         if(known.has(item.id) || props.getProperty('seen:demo:'+item.id)) continue;
         phase='Gmail metadata';
         const m=Gmail.Users.Messages.get('me',item.id,{format:'metadata',metadataHeaders:['From','Subject'],fields:'internalDate,payload(headers(name,value))'});
-        const ref=demoReference_(m,sender,start,w.end,until);
+        let ref=demoReference_(m,sender,start,w.end,until);
+        if(!ref && isDemoBodyEnvelope_(m,sender,start,w.end,until)){
+          phase='synthetic project body';
+          ref=demoBodyFromMessage_(item.id);
+        }
         if(!ref) continue;
         known.add(item.id);
         newItems.push({id:item.id,ref:ref,received:Number(m.internalDate)});
