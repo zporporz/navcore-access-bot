@@ -69,7 +69,7 @@ function doPost(e) {
   if (!lock.tryLock(10000)) return result_(false);
   try {
     const key='window:'+p.id;
-    if (!props.getProperty(key)) props.setProperty(key,JSON.stringify({start:p.start,end:p.start+WINDOW_MS,done:false}));
+    if (!props.getProperty(key)) props.setProperty(key,JSON.stringify({start:p.start,end:p.start+WINDOW_MS,done:false,demoVersion:5}));
     // Even a retry can restore a missing trigger; completed windows cannot be reopened.
     if (!JSON.parse(props.getProperty(key)).done) schedule_();
     return result_(true);
@@ -172,44 +172,71 @@ function prepareDemo() {
   demoSender_(props);
   demoWebhook_();
 }
+// V5: only newly accepted windows, synthetic references, one editable result per request.
+function demoEmbeds_(items,w) {
+  const sorted=items.slice().sort((a,b)=>a.received-b.received || a.id.localeCompare(b.id));
+  const latest=sorted[sorted.length-1];
+  const row=(x,n)=>'**#'+n+' · '+x.ref+'**\n<t:'+Math.floor(x.received/1000)+':T>';
+  const embeds=[{title:'NAVCORE | Simulation Results',description:'Synthetic test data only. '+sorted.length+' result(s).\nRequest: <t:'+Math.floor(w.start/1000)+':T>',color:65535}];
+  if(sorted.length>1) embeds.push({title:'Earlier references',description:sorted.slice(0,-1).map((x,i)=>row(x,i+1)).join('\n\n'),color:8421504});
+  embeds.push({title:'🔴 Latest reference',description:row(latest,sorted.length),color:16724787,timestamp:new Date(latest.received).toISOString()});
+  return embeds;
+}
 function scanDemo_(props,w,windowKey) {
-  if(!props.getProperty('DISCORD_DEMO_WEBHOOK') || w.demoDelivered) return;
+  if(!props.getProperty('DISCORD_DEMO_WEBHOOK') || w.demoVersion!==5) return;
   let phase='sender configuration';
   try {
-  const sender=demoSender_(props);
-  const until=Math.min(Date.now(),w.end);
-  if(until<w.start) return;
-  let token;
-  do {
-    phase='Gmail list';
-    const page=Gmail.Users.Messages.list('me',{
-      q:'from:'+sender+' subject:"NAVCORE Simulation" after:'+Math.floor(w.start/1000)+' before:'+Math.ceil((until+1000)/1000),
-      maxResults:100,pageToken:token,fields:'messages(id),nextPageToken'
-    }) || {};
-    console.info('NAVCORE DEMO candidates: '+(page.messages||[]).length);
-    for(const item of (page.messages||[])){
-      const key='seen:demo:'+item.id;
-      if(props.getProperty(key)) continue;
-      phase='Gmail metadata';
-      const m=Gmail.Users.Messages.get('me',item.id,{format:'metadata',metadataHeaders:['From','Subject'],fields:'internalDate,payload(headers(name,value))'});
-      phase='demo format validation';
-      const ref=demoReference_(m,sender,w.start,w.end,until);
-      if(!ref) {console.info('NAVCORE DEMO candidate did not match');continue;}
-      phase='webhook verification';
-      const url=demoWebhook_();
-      phase='Discord demo delivery';
-      postNotice_(url,'NAVCORE | Simulation Result',
-        'Reference: **'+ref+'**\nStatus: Delivered successfully\nSynthetic test data only.',Number(m.internalDate));
-      phase='demo delivery bookkeeping';
-      props.setProperty(key,String(Date.now()));
-      w.demoDelivered=true;
-      props.setProperty(windowKey,JSON.stringify(w));
-      console.info('NAVCORE DEMO delivered');
-      return;
-    }
-    token=page.nextPageToken;
-  } while(token);
-  console.info('NAVCORE DEMO no matching message');
+    const sender=demoSender_(props);
+    const start=w.start-WINDOW_MS, until=Math.min(Date.now(),w.end);
+    if(until<start) return;
+    const items=Array.isArray(w.demoItems)?w.demoItems.slice():[];
+    const known=new Set(items.map(x=>x.id));
+    const newItems=[];
+    let token;
+    do {
+      phase='Gmail list';
+      const page=Gmail.Users.Messages.list('me',{
+        q:'from:'+sender+' subject:"NAVCORE Simulation" after:'+Math.floor(start/1000)+' before:'+Math.ceil((until+1000)/1000),
+        maxResults:100,pageToken:token,fields:'messages(id),nextPageToken'
+      }) || {};
+      for(const item of (page.messages||[])){
+        if(known.has(item.id) || props.getProperty('seen:demo:'+item.id)) continue;
+        phase='Gmail metadata';
+        const m=Gmail.Users.Messages.get('me',item.id,{format:'metadata',metadataHeaders:['From','Subject'],fields:'internalDate,payload(headers(name,value))'});
+        const ref=demoReference_(m,sender,start,w.end,until);
+        if(!ref) continue;
+        known.add(item.id);
+        newItems.push({id:item.id,ref:ref,received:Number(m.internalDate)});
+      }
+      token=page.nextPageToken;
+    } while(token);
+    if(!newItems.length){console.info('NAVCORE DEMO no new matching message');return;}
+    // Bound script property and embed lengths. Keep the newest 20 in this request.
+    const combined=items.concat(newItems).sort((a,b)=>a.received-b.received || a.id.localeCompare(b.id));
+    const retained=combined.slice(-20);
+    const embeds=demoEmbeds_(retained,w);
+    if(combined.length>20) embeds[0].description+='\nShowing the newest 20 references.';
+    phase='webhook verification';
+    const url=demoWebhook_();
+    const prior=typeof w.demoMessageId==='string' && /^[0-9]{17,20}$/.test(w.demoMessageId)?w.demoMessageId:null;
+    phase='Discord demo delivery';
+    const payload={allowed_mentions:{parse:[]},embeds:embeds};
+    if(!prior) payload.username='NAVCORE Security';
+    const response=UrlFetchApp.fetch(prior?url+'/messages/'+prior:url+'?wait=true',{
+      method:prior?'patch':'post',contentType:'application/json',muteHttpExceptions:true,followRedirects:false,payload:JSON.stringify(payload)
+    });
+    const status=response.getResponseCode();
+    if(status<200 || status>=300) throw new Error('Discord notification failed: HTTP '+status);
+    const result=JSON.parse(response.getContentText());
+    if(!result || !/^[0-9]{17,20}$/.test(String(result.id)) || String(result.channel_id)!==DEMO_CHANNEL_ID) throw new Error('Unexpected demo delivery response');
+    phase='demo delivery bookkeeping';
+    w.demoMessageId=String(result.id);
+    w.demoItems=retained;
+    const updates={};
+    updates[windowKey]=JSON.stringify(w);
+    for(const item of newItems) updates['seen:demo:'+item.id]=String(Date.now());
+    props.setProperties(updates);
+    console.info('NAVCORE DEMO delivered: '+newItems.length+' new reference(s)');
   } catch(err) {
     const msg=String(err && err.message || '');
     const status=msg.match(/^Discord notification failed: HTTP ([0-9]{3})$/);
