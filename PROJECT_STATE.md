@@ -1,0 +1,2 @@
+# Stage 02A
+Foundation authored; human review and CI pending. No deployment, database provisioning, Gmail integration or actual credentials. Only health and signed PING supported. D1 schema prepared but not bound in application logic yet. Next: verify CI, provision free infrastructure, configure public key and verify Discord endpoint, then implement request audit and owner-only notifications. Never forward authentication codes.
