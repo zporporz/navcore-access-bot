@@ -133,12 +133,14 @@ function checkNavigraphMail(e) {
 }
 
 
-// Optional isolated demo: exact self-addressed synthetic subject only.
-// No email body, snippet, arbitrary subject values, or login codes are forwarded.
-const DEMO_SUBJECT = 'NAVCORE Simulation DEMO-824610';
-const DEMO_REFERENCE = 'DEMO-824610';
+// Optional isolated demo: fixed synthetic subject format only.
+// No message body, snippet, arbitrary email content or login codes are forwarded.
 const DEMO_CHANNEL_ID = '1577627526782656653';
-
+function demoSender_(props) {
+  const sender=(props.getProperty('DEMO_SENDER_EMAIL')||'').trim().toLowerCase();
+  if(!/^[a-z0-9._+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(sender) || /(^|\.)navigraph\.com$/i.test(sender.split('@')[1])) throw new Error('Configure a non-Navigraph demo sender address.');
+  return sender;
+}
 function demoWebhook_() {
   const url = PropertiesService.getScriptProperties().getProperty('DISCORD_DEMO_WEBHOOK') || '';
   if (!/^https:\/\/discord\.com\/api\/webhooks\/[0-9]{17,20}\/[A-Za-z0-9_-]+$/.test(url)) throw new Error('Configure DISCORD_DEMO_WEBHOOK.');
@@ -146,34 +148,39 @@ function demoWebhook_() {
   if(r.getResponseCode()!==200 || String(JSON.parse(r.getContentText()).channel_id)!==DEMO_CHANNEL_ID) throw new Error('Demo webhook must belong to the configured request channel.');
   return url;
 }
-
-function demoMatches_(m, owner, start, end, until) {
+function demoReference_(m, sender, start, end, until) {
   const received=Number(m.internalDate);
-  if (!Number.isFinite(received) || received<start || received>=end || received>until) return false;
+  if (!Number.isFinite(received) || received<start || received>=end || received>until) return null;
   const h=Object.fromEntries((m.payload?.headers||[]).map(x=>[x.name.toLowerCase(),x.value]));
   const from=(h.from||'').trim(), match=from.match(/<([^<>]+)>$/);
-  return (match?match[1]:from).toLowerCase()===owner.toLowerCase() && h.subject===DEMO_SUBJECT;
+  if((match?match[1]:from).toLowerCase()!==sender) return null;
+  const ref=(h.subject||'').match(/^NAVCORE Simulation (DEMO-[A-Z0-9]{6,24})$/);
+  return ref ? ref[1] : null;
 }
-
+function prepareDemo() {
+  const props=PropertiesService.getScriptProperties();
+  demoSender_(props);
+  demoWebhook_();
+}
 function scanDemo_(props,w,windowKey) {
   if(!props.getProperty('DISCORD_DEMO_WEBHOOK') || w.demoDelivered) return;
+  const sender=demoSender_(props);
   const until=Math.min(Date.now(),w.end);
   if(until<w.start) return;
-  const owner=String(Gmail.Users.getProfile('me').emailAddress||'');
-  if(!owner) throw new Error('Demo owner unavailable.');
   let token;
   do {
     const page=Gmail.Users.Messages.list('me',{
-      q:'from:me subject:"'+DEMO_SUBJECT+'" after:'+Math.floor(w.start/1000)+' before:'+Math.ceil((until+1000)/1000),
+      q:'from:'+sender+' subject:"NAVCORE Simulation" after:'+Math.floor(w.start/1000)+' before:'+Math.ceil((until+1000)/1000),
       maxResults:100,pageToken:token,fields:'messages(id),nextPageToken'
     });
     for(const item of (page.messages||[])){
       const key='seen:demo:'+item.id;
       if(props.getProperty(key)) continue;
       const m=Gmail.Users.Messages.get('me',item.id,{format:'metadata',metadataHeaders:['From','Subject'],fields:'internalDate,payload(headers(name,value))'});
-      if(!demoMatches_(m,owner,w.start,w.end,until)) continue;
+      const ref=demoReference_(m,sender,w.start,w.end,until);
+      if(!ref) continue;
       postNotice_(demoWebhook_(),'NAVCORE | Simulation Result',
-        'Reference: **'+DEMO_REFERENCE+'**\nStatus: Delivered successfully\nSynthetic test data only.',Number(m.internalDate));
+        'Reference: **'+ref+'**\nStatus: Delivered successfully\nSynthetic test data only.',Number(m.internalDate));
       props.setProperty(key,String(Date.now()));
       w.demoDelivered=true;
       props.setProperty(windowKey,JSON.stringify(w));
