@@ -1,5 +1,7 @@
 name = "navcore-access-bot"
 main = "src/index.ts"
+workers_dev = true
+keep_vars = true
 compatibility_date = "2026-12-02"
 
 [[d1_databases]]

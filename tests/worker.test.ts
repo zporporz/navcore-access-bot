@@ -16,3 +16,16 @@ test("missing signature rejected",async()=>assert.equal((await worker.fetch(new 
 test("missing configuration",async()=>assert.equal((await worker.fetch(await signed('{}'),{})).status,503));
 test("unsupported interaction",async()=>assert.equal((await worker.fetch(await signed('{"type":2}'),{DISCORD_PUBLIC_KEY:key})).status,400));
 test("invalid JSON",async()=>assert.equal((await worker.fetch(await signed('{'),{DISCORD_PUBLIC_KEY:key})).status,400));
+
+const guild="123456789012345678", channel="223456789012345678", role="323456789012345678", user="423456789012345678", id="523456789012345678";
+let writes=0;
+const db={prepare(_sql:string){return {bind(..._args:string[]){return this;}};},async batch(_statements:unknown[]){writes++;return [{meta:{changes:1}},{meta:{changes:1}}];}};
+const env={DISCORD_PUBLIC_KEY:key,DISCORD_GUILD_ID:guild,REQUEST_CHANNEL_ID:channel,REQUEST_ROLE_ID:role,DB:db};
+const click={type:3,id,guild_id:guild,channel_id:channel,member:{user:{id:user},roles:[role],permissions:"0"},data:{custom_id:"navcore_request_v1"}};
+async function invoke(i:unknown, config=env) {return (await worker.fetch(await signed(JSON.stringify(i)),config)).json() as Promise<{type:number;data:{content?:string;flags?:number;components?:unknown[]}}>;}
+test("authorized request recorded privately",async()=>{const before=writes; const response=await invoke(click);assert.equal(response.data.flags,64);assert.match(response.data.content??"",/recorded/);assert.equal(writes,before+1);});
+test("wrong role denied",async()=>{const before=writes;assert.match((await invoke({...click,member:{...click.member,roles:[]}})).data.content??"",/permission/);assert.equal(writes,before);});
+test("wrong guild denied",async()=>{const before=writes;assert.match((await invoke({...click,guild_id:"999999999999999999"})).data.content??"",/not available/);assert.equal(writes,before);});
+test("wrong channel denied",async()=>{const before=writes;assert.match((await invoke({...click,channel_id:"999999999999999999"})).data.content??"",/not available/);assert.equal(writes,before);});
+test("missing configuration denied",async()=>assert.match((await invoke(click,{...env,REQUEST_ROLE_ID:""})).data.content??"",/not configured/));
+test("panel admin only",async()=>{const cmd={...click,type:2,data:{name:"navcore-panel"}};assert.match((await invoke(cmd)).data.content??"",/administrators/);assert.ok((await invoke({...cmd,member:{...cmd.member,permissions:"8"}})).data.components);});

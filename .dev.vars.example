@@ -1,1 +1,4 @@
 DISCORD_PUBLIC_KEY=replace_with_application_public_key
+DISCORD_GUILD_ID=
+REQUEST_CHANNEL_ID=
+REQUEST_ROLE_ID=
