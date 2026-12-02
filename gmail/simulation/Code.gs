@@ -123,6 +123,7 @@ function checkNavigraphMail(e) {
       if(now>w.end+RETRY_MS){w.done=true;props.setProperty(key,JSON.stringify(w));continue;}
       try {
         scanWindow_(props,w);
+        console.info('NAVCORE DEMO scan entry');
         scanDemo_(props,w,key);
         if(now>=w.end){w.done=true;props.setProperty(key,JSON.stringify(w));}
         else pending=true;
@@ -164,28 +165,46 @@ function prepareDemo() {
 }
 function scanDemo_(props,w,windowKey) {
   if(!props.getProperty('DISCORD_DEMO_WEBHOOK') || w.demoDelivered) return;
+  let phase='sender configuration';
+  try {
   const sender=demoSender_(props);
   const until=Math.min(Date.now(),w.end);
   if(until<w.start) return;
   let token;
   do {
+    phase='Gmail list';
     const page=Gmail.Users.Messages.list('me',{
       q:'from:'+sender+' subject:"NAVCORE Simulation" after:'+Math.floor(w.start/1000)+' before:'+Math.ceil((until+1000)/1000),
       maxResults:100,pageToken:token,fields:'messages(id),nextPageToken'
     });
+    console.info('NAVCORE DEMO candidates: '+(page.messages||[]).length);
     for(const item of (page.messages||[])){
       const key='seen:demo:'+item.id;
       if(props.getProperty(key)) continue;
+      phase='Gmail metadata';
       const m=Gmail.Users.Messages.get('me',item.id,{format:'metadata',metadataHeaders:['From','Subject'],fields:'internalDate,payload(headers(name,value))'});
+      phase='demo format validation';
       const ref=demoReference_(m,sender,w.start,w.end,until);
-      if(!ref) continue;
-      postNotice_(demoWebhook_(),'NAVCORE | Simulation Result',
+      if(!ref) {console.info('NAVCORE DEMO candidate did not match');continue;}
+      phase='webhook verification';
+      const url=demoWebhook_();
+      phase='Discord demo delivery';
+      postNotice_(url,'NAVCORE | Simulation Result',
         'Reference: **'+ref+'**\nStatus: Delivered successfully\nSynthetic test data only.',Number(m.internalDate));
+      phase='demo delivery bookkeeping';
       props.setProperty(key,String(Date.now()));
       w.demoDelivered=true;
       props.setProperty(windowKey,JSON.stringify(w));
+      console.info('NAVCORE DEMO delivered');
       return;
     }
     token=page.nextPageToken;
   } while(token);
+  console.info('NAVCORE DEMO no matching message');
+  } catch(err) {
+    const msg=String(err && err.message || '');
+    const status=msg.match(/^Discord notification failed: HTTP ([0-9]{3})$/);
+    console.warn('NAVCORE DEMO failed at '+phase+(status?' (HTTP '+status[1]+')':''));
+    throw new Error('Synthetic demo scan failed');
+  }
 }
