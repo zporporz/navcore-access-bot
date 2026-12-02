@@ -69,9 +69,17 @@ function doPost(e) {
   if (!lock.tryLock(10000)) return result_(false);
   try {
     const key='window:'+p.id;
-    if (!props.getProperty(key)) props.setProperty(key,JSON.stringify({start:p.start,end:p.start+WINDOW_MS,done:false,demoVersion:5}));
-    // Even a retry can restore a missing trigger; completed windows cannot be reopened.
-    if (!JSON.parse(props.getProperty(key)).done) schedule_();
+    const fresh=!props.getProperty(key);
+    if (fresh) props.setProperty(key,JSON.stringify({start:p.start,end:p.start+WINDOW_MS,done:false,demoVersion:5}));
+    const w=JSON.parse(props.getProperty(key));
+    // Schedule the ordinary fallback before the immediate synthetic-only scan.
+    if (!w.done) {
+      schedule_();
+      if(fresh && props.getProperty('DISCORD_DEMO_WEBHOOK')){
+        try {scanDemo_(props,w,key);}
+        catch (_) {console.warn('NAVCORE immediate synthetic scan failed; scheduled scan remains active');}
+      }
+    }
     return result_(true);
   } finally {lock.releaseLock();}
 }
