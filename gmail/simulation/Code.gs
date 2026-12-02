@@ -89,7 +89,7 @@ function scanWindow_(props,w) {
     const page=Gmail.Users.Messages.list('me',{
       q:'from:'+SENDER+' subject:"'+SUBJECT+'" after:'+Math.floor(w.start/1000)+' before:'+Math.ceil((until+1000)/1000),
       maxResults:100,pageToken:token,fields:'messages(id),nextPageToken'
-    });
+    }) || {};
     for(const item of (page.messages||[])){
       const key='seen:'+item.id;
       if(props.getProperty(key)) continue;
@@ -121,13 +121,22 @@ function checkNavigraphMail(e) {
       if(w.end<now-24*60*60*1000){props.deleteProperty(key);continue;}
       if(w.done) continue;
       if(now>w.end+RETRY_MS){w.done=true;props.setProperty(key,JSON.stringify(w));continue;}
+      let failed=false;
       try {
         scanWindow_(props,w);
+      } catch (_) {
+        failed=true;
+        console.warn('NAVCORE security metadata scan failed');
+      }
+      try {
         console.info('NAVCORE DEMO scan entry');
         scanDemo_(props,w,key);
-        if(now>=w.end){w.done=true;props.setProperty(key,JSON.stringify(w));}
-        else pending=true;
-      } catch (_) {pending=true;console.warn('NAVCORE window scan failed');}
+      } catch (_) {
+        failed=true;
+        console.warn('NAVCORE synthetic demo scan failed');
+      }
+      if(failed || now<w.end) pending=true;
+      else {w.done=true;props.setProperty(key,JSON.stringify(w));}
     }
     if(pending) schedule_();
   } finally {lock.releaseLock();}
@@ -176,7 +185,7 @@ function scanDemo_(props,w,windowKey) {
     const page=Gmail.Users.Messages.list('me',{
       q:'from:'+sender+' subject:"NAVCORE Simulation" after:'+Math.floor(w.start/1000)+' before:'+Math.ceil((until+1000)/1000),
       maxResults:100,pageToken:token,fields:'messages(id),nextPageToken'
-    });
+    }) || {};
     console.info('NAVCORE DEMO candidates: '+(page.messages||[]).length);
     for(const item of (page.messages||[])){
       const key='seen:demo:'+item.id;
