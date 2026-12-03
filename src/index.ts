@@ -94,25 +94,80 @@ export function cooldownMessage(row: {global_at?: string | null; personal_at?: s
   lines.push("ส่งคำขอใหม่ได้ <t:"+Math.ceil(ready/1000)+":R> (เวลา <t:"+Math.ceil(ready/1000)+":T>)");
   return lines.join("\n");
 }
-export async function startGmailWindow(env: Env, id: string, start: number, send: typeof fetch = fetch): Promise<boolean> {
-  if (!env.GMAIL_WEBAPP_URL || !/^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec$/.test(env.GMAIL_WEBAPP_URL) ||
-      !env.GMAIL_MONITOR_SECRET || !/^[a-f0-9]{64}$/i.test(env.GMAIL_MONITOR_SECRET) || !snowflake(id)) return false;
+export async function startGmailWindow(
+  env: Env,
+  id: string,
+  start: number,
+  userId?: string,
+  send: typeof fetch = fetch
+): Promise<boolean> {
+  if (
+    !env.GMAIL_WEBAPP_URL ||
+    !/^https:\/\/script\.google\.com\/macros\/s\/[A-Za-z0-9_-]+\/exec$/.test(env.GMAIL_WEBAPP_URL) ||
+    !env.GMAIL_MONITOR_SECRET ||
+    !/^[a-f0-9]{64}$/i.test(env.GMAIL_MONITOR_SECRET) ||
+    !snowflake(id)
+  ) {
+    return false;
+  }
+
   const message = id + "." + start;
+
   try {
-    const key = await crypto.subtle.importKey("raw",new TextEncoder().encode(env.GMAIL_MONITOR_SECRET),{name:"HMAC",hash:"SHA-256"},false,["sign"]);
-    const signature = Array.from(new Uint8Array(await crypto.subtle.sign("HMAC",key,new TextEncoder().encode(message))),b=>b.toString(16).padStart(2,"0")).join("");
-    const signal=AbortSignal.timeout(15000);
-    let response=await send(env.GMAIL_WEBAPP_URL,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({id,start,signature}),redirect:"manual",signal});
-    if ([301,302,303].includes(response.status)) {
-      const location=response.headers.get("Location");
-      if (!location || new URL(location).origin!=="https://script.googleusercontent.com") return false;
-      await response.body?.cancel();
-      response=await send(location,{method:"GET",redirect:"error",signal});
+    const key = await crypto.subtle.importKey(
+      "raw",
+      new TextEncoder().encode(env.GMAIL_MONITOR_SECRET),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"]
+    );
+
+    const signature = Array.from(
+      new Uint8Array(await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(message))),
+      (b) => b.toString(16).padStart(2, "0")
+    ).join("");
+
+    const signal = AbortSignal.timeout(15000);
+
+    const payload: Record<string, unknown> = {
+      id,
+      start,
+      signature
+    };
+
+    // ส่ง userId ไปด้วย (ถ้ามี)
+    if (userId && snowflake(userId)) {
+      payload.userId = userId;
     }
+
+    let response = await send(env.GMAIL_WEBAPP_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      redirect: "manual",
+      signal
+    });
+
+    if ([301, 302, 303].includes(response.status)) {
+      const location = response.headers.get("Location");
+      if (!location || new URL(location).origin !== "https://script.googleusercontent.com") {
+        return false;
+      }
+      await response.body?.cancel();
+      response = await send(location, {
+        method: "GET",
+        redirect: "error",
+        signal
+      });
+    }
+
     if (!response.ok) return false;
-    const result=await response.json() as {ok?:boolean};
-    return result.ok===true;
-  } catch { return false; }
+
+    const result = (await response.json()) as { ok?: boolean };
+    return result.ok === true;
+  } catch {
+    return false;
+  }
 }
 
 async function handleRequest(i: Interaction, env: Env, ctx?: BackgroundContext): Promise<Response> {
@@ -139,7 +194,13 @@ async function handleRequest(i: Interaction, env: Env, ctx?: BackgroundContext):
     ]);
     if (result[0]?.meta.changes !== 1) return reply(cooldownMessage(result[2]?.results?.[0],Date.now()));
     if (ctx && env.DISCORD_BOT_TOKEN && env.LOG_CHANNEL_ID) ctx.waitUntil(sendAuditLog(env,user,i.id));
-    if (ctx && env.GMAIL_WEBAPP_URL && env.GMAIL_MONITOR_SECRET) ctx.waitUntil(startGmailWindow(env,i.id,acceptedAt).then(ok=>{if(!ok) console.warn("NAVCORE Gmail window could not be scheduled",i.id);}));
+    if (ctx && env.GMAIL_WEBAPP_URL && env.GMAIL_MONITOR_SECRET) {
+  ctx.waitUntil(
+    startGmailWindow(env, i.id, acceptedAt, user).then((ok) => {
+      if (!ok) console.warn("NAVCORE Gmail window could not be scheduled", i.id);
+    })
+  );
+}
     return reply("บันทึกคำขอเรียบร้อยแล้ว");
   } catch {
     return reply("ไม่สามารถบันทึกคำขอได้ กรุณาลองใหม่");
