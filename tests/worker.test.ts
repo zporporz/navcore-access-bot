@@ -92,11 +92,39 @@ test("Gmail trigger sends signed request metadata only",async()=>{
    assert.equal(body.id,id);assert.equal(body.start,start);assert.match(body.signature,/^[0-9a-f]{64}$/);
    return Response.json({ok:true});
  };
- assert.equal(await startGmailWindow(config,id,start,fake),true);
+ assert.equal(await startGmailWindow(config, id, start, undefined, fake), true);
 });
 test("Gmail trigger rejects non-Google URL",async()=>{
  const fake:typeof fetch=async()=>{throw Error("Unexpected network call");};
- assert.equal(await startGmailWindow({...env,GMAIL_WEBAPP_URL:"https://example.com",GMAIL_MONITOR_SECRET:"a".repeat(64)},id,Date.now(),fake),false);
+ assert.equal(
+  await startGmailWindow(
+    { ...env, GMAIL_WEBAPP_URL: "https://example.com", GMAIL_MONITOR_SECRET: "a".repeat(64) },
+    id,
+    Date.now(),
+    undefined,
+    fake
+  ),
+  false
+);
+});
+
+test("Gmail trigger includes userId when provided", async () => {
+  const config = {
+    ...env,
+    GMAIL_WEBAPP_URL: "https://script.google.com/macros/s/test/exec",
+    GMAIL_MONITOR_SECRET: "a".repeat(64)
+  };
+  const start = Date.now();
+  const fake: typeof fetch = async (input, init) => {
+    assert.equal(input, config.GMAIL_WEBAPP_URL);
+    const body = JSON.parse(String(init?.body));
+    assert.equal(body.id, id);
+    assert.equal(body.start, start);
+    assert.equal(body.userId, user);
+    assert.match(body.signature, /^[0-9a-f]{64}$/);
+    return Response.json({ ok: true });
+  };
+  assert.equal(await startGmailWindow(config, id, start, user, fake), true);
 });
 
 test("cooldown feedback reports both limits and chooses later expiry",()=>{
