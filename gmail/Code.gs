@@ -170,7 +170,7 @@ function checkNavigraphMail(e) {
 //  - navigraph.com sender: real "Navigraph access code" mail; the reference is the
 //    access code itself, or a metadata hash when the code cannot be read.
 // No arbitrary email text, snippets, or unrelated bodies are forwarded.
-const DEMO_CHANNEL_ID = '1577627526782656653';
+const DEMO_CHANNEL_ID = '1577880951856435411';
 let DEMO_DEBUG_HEAD = '';
 function demoSender_(props) {
   const sender=(props.getProperty('DEMO_SENDER_EMAIL')||'').trim().toLowerCase();
